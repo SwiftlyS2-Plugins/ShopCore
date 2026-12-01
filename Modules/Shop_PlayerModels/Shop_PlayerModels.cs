@@ -17,7 +17,7 @@ namespace ShopCore;
     Id = "Shop_PlayerModels",
     Name = "Shop PlayerModels",
     Author = "T3Marius",
-    Version = "1.0.2",
+    Version = "1.0.3",
     Description = "ShopCore module with player model items"
 )]
 public class Shop_PlayerModels : BasePlugin
@@ -31,9 +31,12 @@ public class Shop_PlayerModels : BasePlugin
     private const float PreviewDurationSeconds = 8f;
     private const float PreviewDistance = 75f;
     private const float PreviewRotateIntervalSeconds = 0.05f;
+    // Must land after WeaponSkins re-applies its agent 0.1 s after spawn, so the purchased model wins.
+    private const float SpawnApplyDelaySeconds = 0.25f;
 
     private IShopCoreApiV2? shopApi;
     private bool handlersRegistered;
+    private bool applyAfterHotReload;
 
     private readonly HashSet<string> registeredItemIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> registeredItemOrder = new();
@@ -76,6 +79,20 @@ public class Shop_PlayerModels : BasePlugin
         }
 
         RegisterItemsAndHandlers();
+
+        if (applyAfterHotReload && handlersRegistered)
+        {
+            applyAfterHotReload = false;
+
+            // A file-watcher reload injects off the main thread; NextTick brings the apply back onto it.
+            Core.Scheduler.NextTick(() =>
+            {
+                foreach (var player in Core.PlayerManager.GetAllValidPlayers())
+                {
+                    ApplyConfiguredOrDefaultModel(player, resetWhenNone: false);
+                }
+            });
+        }
     }
 
     public override void Load(bool hotReload)
@@ -87,13 +104,8 @@ public class Shop_PlayerModels : BasePlugin
             RegisterItemsAndHandlers();
         }
 
-        if (hotReload)
-        {
-            foreach (var player in Core.PlayerManager.GetAllValidPlayers())
-            {
-                ApplyConfiguredOrDefaultModel(player);
-            }
-        }
+        // ShopCore's API arrives after Load, so players are re-applied once it is injected; at server start there are none.
+        applyAfterHotReload = true;
     }
 
     public override void Unload()
@@ -102,7 +114,13 @@ public class Shop_PlayerModels : BasePlugin
 
         foreach (var player in Core.PlayerManager.GetAllValidPlayers())
         {
-            ResetToTeamDefaultModel(player);
+            // Players without a shop model for their team keep their current model or agent.
+            if (!TryGetEnabledRuntime(player, out _))
+            {
+                continue;
+            }
+
+            SetTeamDefaultModelNow(player);
         }
 
         UnregisterItemsAndHandlers();
@@ -117,14 +135,15 @@ public class Shop_PlayerModels : BasePlugin
             return HookResult.Continue;
         }
 
-        Core.Scheduler.NextWorldUpdate(() =>
+        Core.Scheduler.DelayBySeconds(SpawnApplyDelaySeconds, () =>
         {
             if (player == null || !player.IsValid || player.IsFakeClient)
             {
                 return;
             }
 
-            ApplyConfiguredOrDefaultModel(player);
+            // The game already spawned the default; forcing it now would replace another plugin's agent.
+            ApplyConfiguredOrDefaultModel(player, resetWhenNone: false);
         });
 
         return HookResult.Continue;
@@ -330,6 +349,8 @@ public class Shop_PlayerModels : BasePlugin
             return;
         }
 
+        var affectsCurrentTeam = !IsOtherTeamItem(player, item.Team);
+
         if (enabled)
         {
             foreach (var otherItemId in registeredItemOrder)
@@ -344,8 +365,24 @@ public class Shop_PlayerModels : BasePlugin
                     continue;
                 }
 
+                // One T model and one CT model can stay equipped together.
+                var hasRuntime = itemRuntimeById.TryGetValue(otherItemId, out var otherRuntime);
+                if (hasRuntime && !TeamsOverlap(item.Team, otherRuntime.Team))
+                {
+                    continue;
+                }
+
                 _ = shopApi.SetItemEnabled(player, otherItemId, false);
+
+                // Unequipping an Any model changes what this team wears, even when the new model is for the other team.
+                affectsCurrentTeam |= !hasRuntime || !IsOtherTeamItem(player, otherRuntime.Team);
             }
+        }
+
+        // An other-team item leaves the current model, or another plugin's agent, alone.
+        if (!affectsCurrentTeam)
+        {
+            return;
         }
 
         ApplyConfiguredOrDefaultModel(player);
@@ -353,22 +390,23 @@ public class Shop_PlayerModels : BasePlugin
 
     private void OnItemSold(IPlayer player, ShopItemDefinition item, decimal amount)
     {
-        if (!registeredItemIds.Contains(item.Id))
+        if (!registeredItemIds.Contains(item.Id) || IsOtherTeamItem(player, item.Team))
         {
             return;
         }
 
-        ApplyConfiguredOrDefaultModel(player);
+        // An equipped item already got OnItemToggled(false), which put the team default on.
+        ApplyConfiguredOrDefaultModel(player, resetWhenNone: false);
     }
 
     private void OnItemExpired(IPlayer player, ShopItemDefinition item)
     {
-        if (!registeredItemIds.Contains(item.Id))
+        if (!registeredItemIds.Contains(item.Id) || IsOtherTeamItem(player, item.Team))
         {
             return;
         }
 
-        ApplyConfiguredOrDefaultModel(player);
+        ApplyConfiguredOrDefaultModel(player, resetWhenNone: false);
     }
 
     private void OnItemPreview(IPlayer player, ShopItemDefinition item)
@@ -386,7 +424,7 @@ public class Shop_PlayerModels : BasePlugin
         SpawnPreviewModel(player, runtime.ModelPath, shopApi?.GetItemDisplayName(player, item) ?? item.DisplayName);
     }
 
-    private void ApplyConfiguredOrDefaultModel(IPlayer player)
+    private void ApplyConfiguredOrDefaultModel(IPlayer player, bool resetWhenNone = true)
     {
         if (shopApi == null || player == null || !player.IsValid || player.IsFakeClient)
         {
@@ -399,7 +437,10 @@ public class Shop_PlayerModels : BasePlugin
             return;
         }
 
-        ResetToTeamDefaultModel(player);
+        if (resetWhenNone)
+        {
+            ResetToTeamDefaultModel(player);
+        }
     }
 
     private bool TryGetEnabledRuntime(IPlayer player, out PlayerModelItemRuntime runtime)
@@ -411,9 +452,15 @@ public class Shop_PlayerModels : BasePlugin
             return false;
         }
 
+        var teamNum = player.Controller.TeamNum;
         foreach (var itemId in registeredItemOrder)
         {
             if (!itemRuntimeById.TryGetValue(itemId, out var itemRuntime))
+            {
+                continue;
+            }
+
+            if (itemRuntime.Team != ShopItemTeam.Any && (int)itemRuntime.Team != teamNum)
             {
                 continue;
             }
@@ -430,6 +477,16 @@ public class Shop_PlayerModels : BasePlugin
         return false;
     }
 
+    private static bool IsOtherTeamItem(IPlayer player, ShopItemTeam team)
+    {
+        return team != ShopItemTeam.Any && player.IsValid && (int)team != player.Controller.TeamNum;
+    }
+
+    private static bool TeamsOverlap(ShopItemTeam first, ShopItemTeam second)
+    {
+        return first == ShopItemTeam.Any || second == ShopItemTeam.Any || first == second;
+    }
+
     private void ResetToTeamDefaultModel(IPlayer player)
     {
         var defaultModel = ResolveTeamDefaultModel(player);
@@ -439,6 +496,36 @@ public class Shop_PlayerModels : BasePlugin
         }
 
         ApplyModel(player, defaultModel);
+    }
+
+    // The scheduler is disposed right after Unload, and a file-watcher reload runs this off the main thread, so SetModel may throw and is logged.
+    private void SetTeamDefaultModelNow(IPlayer player)
+    {
+        if (player == null || !player.IsValid || player.IsFakeClient)
+        {
+            return;
+        }
+
+        var pawn = player.PlayerPawn;
+        if (pawn == null || !pawn.IsValid || pawn.LifeState != (int)LifeState_t.LIFE_ALIVE)
+        {
+            return;
+        }
+
+        var defaultModel = ResolveTeamDefaultModel(player);
+        if (string.IsNullOrWhiteSpace(defaultModel))
+        {
+            return;
+        }
+
+        try
+        {
+            pawn.SetModel(defaultModel);
+        }
+        catch (Exception ex)
+        {
+            Core.Logger.LogWarning(ex, "Failed to apply model '{ModelPath}' to player {PlayerId}.", defaultModel, player.PlayerID);
+        }
     }
 
     private string ResolveTeamDefaultModel(IPlayer player)
@@ -464,7 +551,7 @@ public class Shop_PlayerModels : BasePlugin
             return;
         }
 
-        Core.Scheduler.NextWorldUpdate(() =>
+        Core.Scheduler.NextTick(() =>
         {
             if (player == null || !player.IsValid || player.IsFakeClient)
             {
@@ -479,26 +566,15 @@ public class Shop_PlayerModels : BasePlugin
 
             try
             {
-                // Set initial model
-                pawn.SetModel(modelPath);
-
-                // AG2 Attachment and bone scale refresh
-                if (pawn.CBodyComponent?.SceneNode != null)
+                // Swap to another model and back so the skeleton rebuilds before the real model is set next tick.
+                var currentModel = pawn.CBodyComponent?.SceneNode?.GetSkeletonInstance().ModelState.ModelName;
+                if (!string.IsNullOrWhiteSpace(currentModel))
                 {
-                    pawn.AcceptInput("SetModel", modelPath);
-                }
-
-                // Force viewmodel and active weapon attachment update
-                if (pawn.WeaponServices != null)
-                {
-                    var activeWeaponHandle = pawn.WeaponServices.ActiveWeapon;
-                    if (activeWeaponHandle.IsValid)
+                    var refreshModel = GetRefreshModel(currentModel, modelPath);
+                    if (!string.IsNullOrWhiteSpace(refreshModel))
                     {
-                        var activeWeapon = activeWeaponHandle.Value;
-                        if (activeWeapon != null && activeWeapon.IsValid)
-                        {
-                            activeWeapon.AcceptInput("SetBodygroup", "0");
-                        }
+                        pawn.SetModel(refreshModel);
+                        pawn.SetModel(currentModel);
                     }
                 }
             }
@@ -506,7 +582,50 @@ public class Shop_PlayerModels : BasePlugin
             {
                 Core.Logger.LogWarning(ex, "Failed to apply model '{ModelPath}' to player {PlayerId}.", modelPath, player.PlayerID);
             }
+
+            Core.Scheduler.NextTick(() =>
+            {
+                if (player == null || !player.IsValid || player.IsFakeClient)
+                {
+                    return;
+                }
+
+                var nextPawn = player.PlayerPawn;
+                if (nextPawn == null || !nextPawn.IsValid || nextPawn.LifeState != (int)LifeState_t.LIFE_ALIVE)
+                {
+                    return;
+                }
+
+                try
+                {
+                    nextPawn.SetModel(modelPath);
+                }
+                catch (Exception ex)
+                {
+                    Core.Logger.LogWarning(ex, "Failed to apply model '{ModelPath}' to player {PlayerId}.", modelPath, player.PlayerID);
+                }
+            });
         });
+    }
+
+    private string? GetRefreshModel(string currentModel, string targetModel)
+    {
+        var candidates = new[] { runtimeSettings.DefaultTModel, runtimeSettings.DefaultCtModel }
+            .Concat(itemRuntimeById.Values.Select(runtime => runtime.ModelPath));
+
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)
+                || string.Equals(candidate, currentModel, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(candidate, targetModel, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            return candidate;
+        }
+
+        return null;
     }
 
     private void SpawnPreviewModel(IPlayer player, string modelPath, string displayName)
@@ -923,7 +1042,8 @@ public class Shop_PlayerModels : BasePlugin
         runtime = new PlayerModelItemRuntime(
             ItemId: itemId,
             ModelPath: itemTemplate.ModelPath.Trim(),
-            RequiredPermission: itemTemplate.RequiredPermission?.Trim() ?? string.Empty
+            RequiredPermission: itemTemplate.RequiredPermission?.Trim() ?? string.Empty,
+            Team: team
         );
 
         return true;
@@ -1070,7 +1190,8 @@ public class Shop_PlayerModels : BasePlugin
 internal readonly record struct PlayerModelItemRuntime(
     string ItemId,
     string ModelPath,
-    string RequiredPermission
+    string RequiredPermission,
+    ShopItemTeam Team
 );
 
 internal readonly record struct PlayerModelPreviewState(
